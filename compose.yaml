@@ -1,0 +1,20 @@
+# Services for the backend tests (Redis and PostgreSQL 17, 18 and 19).
+services:
+  redis:
+    image: redis:8
+    ports: ["6379:6379"]
+  postgres17:
+    image: postgres:17
+    environment: &pg_env
+      POSTGRES_USER: realtime
+      POSTGRES_PASSWORD: realtime
+      POSTGRES_DB: realtime
+    ports: ["5417:5432"]
+  postgres18:
+    image: postgres:18
+    environment: *pg_env
+    ports: ["5418:5432"]
+  postgres19:
+    image: postgres:19
+    environment: *pg_env
+    ports: ["5419:5432"]

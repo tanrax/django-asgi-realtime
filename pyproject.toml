@@ -1,0 +1,101 @@
+[project]
+name = "django-asgi-realtime"
+version = "1.0.0"
+description = "WebSockets built into Django's request cycle, without Channels or Daphne: views in urls.py, pub/sub, topics, presence."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{ name = "Andros Fenollosa" }]
+keywords = ["django", "asgi", "websocket", "websockets", "realtime", "pubsub", "presence"]
+classifiers = [
+	"Development Status :: 5 - Production/Stable",
+	"Environment :: Web Environment",
+	"Framework :: Django",
+	"Intended Audience :: Developers",
+	"Operating System :: OS Independent",
+	"Programming Language :: Python :: 3",
+	"Programming Language :: Python :: 3.12",
+	"Programming Language :: Python :: 3.13",
+	"Programming Language :: Python :: 3.14",
+	"Topic :: Internet :: WWW/HTTP",
+	"Topic :: Internet :: WWW/HTTP :: Dynamic Content",
+	"Typing :: Typed",
+]
+dependencies = ["django>=6.1"]
+
+[project.urls]
+Homepage = "https://github.com/tanrax/django-asgi-realtime"
+Documentation = "https://github.com/tanrax/django-asgi-realtime#readme"
+Repository = "https://github.com/tanrax/django-asgi-realtime"
+Issues = "https://github.com/tanrax/django-asgi-realtime/issues"
+
+[project.optional-dependencies]
+redis = ["redis>=6.0"]
+postgres = ["psycopg>=3.2"]
+server = ["uvicorn[standard]>=0.35"]
+
+[dependency-groups]
+dev = [
+	"pytest>=9.0",
+	"pytest-asyncio>=1.3",
+	"pytest-django>=4.11",
+	"ruff>=0.15",
+	"uvicorn>=0.35",
+	"websockets>=15.0",
+	"wsproto>=1.2",
+	"hypercorn>=0.18",
+	"granian>=2.5",
+	"redis>=6.0",
+	"psycopg[binary]>=3.2",
+	# Only to test coexistence with existing Channels/Daphne projects.
+	"channels>=4.3",
+	"daphne>=4.2",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/django_asgi_realtime"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "README.md", "LICENSE"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+src = ["src", "tests"]
+
+[tool.ruff.format]
+indent-style = "tab"
+quote-style = "double"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B", "ASYNC", "RUF", "SIM"]
+# W191/E101 complain about tabs (we indent with tabs on purpose).
+# SIM117 would merge the Given and When blocks of our tests.
+# RUF012 flags Django idioms such as Meta.indexes and Migration.operations.
+ignore = ["W191", "E101", "E501", "SIM117", "RUF012"]
+
+[tool.ruff.lint.per-file-ignores]
+# Test helpers take a per-call timeout on purpose, like Channels' communicator,
+# and may poll for a condition with a deadline.
+"tests/**" = ["ASYNC109", "ASYNC110"]
+"src/django_asgi_realtime/testing.py" = ["ASYNC109"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["django_asgi_realtime", "testapp"]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "testapp.settings"
+pythonpath = ["tests"]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+	"servers: end-to-end tests against real ASGI servers",
+	"redis: needs a Redis server (REDIS_URL)",
+	"postgres: needs a PostgreSQL server (POSTGRES_DSN)",
+]
