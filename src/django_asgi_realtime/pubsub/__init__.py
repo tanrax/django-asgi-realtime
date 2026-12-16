@@ -33,7 +33,14 @@ from django.core.signals import setting_changed
 from django.db import transaction
 from django.utils.module_loading import import_string
 
-from .base import BasePubSub, Message, Subscription, SubscriptionOverflow
+from .base import (
+	BasePubSub,
+	InvalidMessageId,
+	Message,
+	Recovery,
+	Subscription,
+	SubscriptionOverflow,
+)
 
 DEFAULT_PUBSUB_ALIAS = "default"
 DEFAULT_SETTINGS = {
@@ -135,6 +142,34 @@ def publish(topic: str, data: Any, *, using: str = DEFAULT_PUBSUB_ALIAS) -> str 
 	raise RuntimeError("publish() was called from async code; use 'await apublish()'.")
 
 
+async def alast_id(topic: str, *, using: str = DEFAULT_PUBSUB_ALIAS) -> str | None:
+	"""
+	The id to pass as ``since`` to recover what is published to ``topic`` from
+	now on, or None if the backend keeps no history. Call it before loading
+	the data a page renders, so nothing published in between is lost.
+	"""
+	return await pubsubs[using].alast_id(topic)
+
+
+async def _last_id_from_sync(topic: str, using: str) -> str | None:
+	if pubsubs.exists(using):
+		return await pubsubs[using].alast_id(topic)
+	backend = pubsubs.create(using)
+	try:
+		return await backend.alast_id(topic)
+	finally:
+		await backend.aclose()
+
+
+def last_id(topic: str, *, using: str = DEFAULT_PUBSUB_ALIAS) -> str | None:
+	"""Synchronous alast_id(), for sync views."""
+	try:
+		asyncio.get_running_loop()
+	except RuntimeError:
+		return async_to_sync(_last_id_from_sync)(topic, using)
+	raise RuntimeError("last_id() was called from async code; use 'await alast_id()'.")
+
+
 def publish_on_commit(
 	topic: str,
 	data: Any,
@@ -159,11 +194,15 @@ def publish_on_commit(
 __all__ = [
 	"DEFAULT_PUBSUB_ALIAS",
 	"BasePubSub",
+	"InvalidMessageId",
 	"Message",
 	"PubSubHandler",
+	"Recovery",
 	"Subscription",
 	"SubscriptionOverflow",
+	"alast_id",
 	"apublish",
+	"last_id",
 	"publish",
 	"publish_on_commit",
 	"pubsubs",

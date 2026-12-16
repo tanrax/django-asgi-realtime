@@ -4,12 +4,14 @@ import asyncio
 import contextlib
 import threading
 import uuid
+from datetime import timedelta
 
 import pytest
 from asgiref.sync import ThreadSensitiveContext, sync_to_async
 from django.core.exceptions import ImproperlyConfigured
 from django.db import transaction
 from django.test import override_settings
+from django.utils import timezone
 from django.utils.module_loading import import_string
 
 from backends import (
@@ -21,7 +23,15 @@ from backends import (
 	SQLITE,
 	isolate,
 )
-from django_asgi_realtime.pubsub import apublish, publish, publish_on_commit, pubsubs
+from django_asgi_realtime.models import PubSubMessage
+from django_asgi_realtime.pubsub import (
+	alast_id,
+	apublish,
+	last_id,
+	publish,
+	publish_on_commit,
+	pubsubs,
+)
 from wsdriver import WebSocketSession
 
 
@@ -63,6 +73,66 @@ async def test_publish_refuses_to_run_inside_the_event_loop():
 	# Given / When / Then
 	with pytest.raises(RuntimeError, match="apublish"):
 		publish("t", "data")
+
+
+async def test_last_id_from_sync_code_matches_the_async_one():
+	# Given
+	await apublish("page", "rendered")
+
+	# When
+	from_sync = await sync_to_async(last_id)("page")
+	from_async = await alast_id("page")
+
+	# Then
+	assert from_sync == from_async is not None
+
+
+async def test_last_id_refuses_to_run_inside_the_event_loop():
+	# Given / When / Then
+	with pytest.raises(RuntimeError, match="alast_id"):
+		last_id("page")
+
+
+@pytest.mark.django_db(transaction=True, reset_sequences=True)
+async def test_database_retention_keeps_the_newest_message():
+	# Given: a quiet site; its only message is older than RETENTION.
+	backend = import_string(DATABASE)("t", {"OPTIONS": {"RETENTION": 60}})
+	old_id = await backend.apublish("news", "old")
+	since = await backend.alast_id("news")
+	await PubSubMessage.objects.aupdate(created_at=timezone.now() - timedelta(hours=1))
+
+	# When
+	await backend._trim()
+	await backend.apublish("news", "new")
+	recovery = await backend.arecover("news", since=since)
+	await backend.aclose()
+
+	# Then: kept, so recovery can tell nothing after it was trimmed.
+	assert since == old_id
+	assert recovery.complete is True
+	assert [m.data for m in recovery.messages] == ["new"]
+
+
+@pytest.mark.django_db(transaction=True, reset_sequences=True)
+async def test_database_retention_still_trims_older_messages():
+	# Given
+	backend = import_string(DATABASE)("t", {"OPTIONS": {"RETENTION": 60}})
+	first = await backend.apublish("news", "first")
+	await backend.apublish("news", "second")
+	newest = await backend.apublish("news", "third")
+	await PubSubMessage.objects.aupdate(created_at=timezone.now() - timedelta(hours=1))
+
+	# When
+	await backend._trim()
+	remaining = [
+		str(pk) async for pk in PubSubMessage.objects.values_list("pk", flat=True)
+	]
+	recovery = await backend.arecover("news", since=first)
+	await backend.aclose()
+
+	# Then
+	assert remaining == [newest]
+	assert recovery.complete is False
 
 
 @pytest.mark.django_db(transaction=True)

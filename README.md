@@ -277,6 +277,7 @@ def build_report(user_id):
 - `publish()` works from a worker or a management command without an event loop: it opens a single-use pub/sub connection, publishes and closes it. From async code use `apublish()`; `publish()` refuses to run inside the event loop.
 - `publish_on_commit(topic, data, database=None)` waits for the commit of the transaction on that database. Outside a transaction it publishes right away.
 - All of them accept `using="alias"` to choose a `PUBSUB` alias. `apublish()` and `publish()` return the message id when the backend keeps history.
+- `alast_id(topic)` and `last_id(topic)` return the id to recover from later (see [Recovering missed messages](#recovering-missed-messages)), or `None` without history.
 - Data is encoded with Django's JSON encoder. Topics are strings of up to 255 characters.
 
 ### One socket, many topics, with authorization and presence
@@ -320,7 +321,7 @@ import { Realtime } from "/static/django_asgi_realtime/realtime.js";
 const room = new Realtime("/realtime/").subscribe("chat:42", {
 	onMessage: (data) => render(data),
 	onPresence: (users) => renderUsers(users), // [{key, metas}]
-	onJoin: (reply) => console.log("recovered", reply.recovered),
+	onGap: () => reloadMessages(), // missed messages could not be replayed
 });
 await room.ready;
 await room.publish({ text: "hello" });
@@ -354,14 +355,59 @@ Client -> server
 {"op": "ping",        "ref": "4"}
 
 Server -> client
-{"op": "reply", "ref": "1", "status": "ok", "response": {"recovered": 2}}
+{"op": "reply", "ref": "1", "status": "ok", "response": {"recovered": 2, "complete": true}}
 {"op": "reply", "ref": "1", "status": "error", "response": {"reason": "unauthorized"}}
 {"op": "message", "topic": "chat:42", "id": "18", "data": {...}}
 {"op": "presence_state", "topic": "chat:42", "state": {...}}
 {"op": "presence_diff", "topic": "chat:42", "joins": {...}, "leaves": {...}}
 ```
 
-`since` is the id of the last message the client saw: what it missed is replayed before the live messages, without duplicates. Error reasons: `unknown topic`, `unauthorized`, `forbidden`, `invalid topic`, `already subscribed`, `not subscribed`, `too many subscriptions`, `unknown op`, `invalid request` and `internal error`. Invalid JSON closes the connection with 1007, a binary frame with 1003, and a subscriber that falls too far behind with 1013 (reconnect and recover with `since`).
+`since` is the id of the last message the client saw: what it missed is replayed before the live messages, without duplicates, and the reply says how many and whether that is all of them (see [Recovering missed messages](#recovering-missed-messages)). Without `since` the reply is `{"recovered": null}`. Error reasons: `unknown topic`, `unauthorized`, `forbidden`, `invalid topic`, `invalid since`, `already subscribed`, `not subscribed`, `too many subscriptions`, `unknown op`, `invalid request` and `internal error`. Invalid JSON closes the connection with 1007, a binary frame with 1003, and a subscriber that falls too far behind with 1013 (reconnect and recover with `since`).
+
+### Recovering missed messages
+
+When it reconnects, `realtime.js` sends the id of the last message it saw, and the server replays what was published since then before any live message, without duplicates. This needs a topic with `history = True` (the default) and a backend that keeps history: all of them except `RedisPubSub` without `HISTORY_SIZE` and `PostgresPubSub` in `"inline"` mode.
+
+Recovery is all or nothing. When the server cannot replay everything the client missed, because there were more than `HISTORY_LIMIT` messages (100) or retention already deleted some of them, it replays none and answers `{"recovered": 0, "complete": false}`. A partial replay would leave a gap nobody notices; this way the page knows it has to reload its state, and live messages keep coming. On a topic without history the answer is `{"recovered": null, "complete": false}`.
+
+The first subscription has the same problem: whatever is published between rendering the page and subscribing would be lost. Read `alast_id()` in the view **before** loading the data, and pass it to the page as `since`:
+
+```python
+from django.shortcuts import render
+
+from django_asgi_realtime.pubsub import alast_id
+
+from .models import ChatMessage
+
+
+async def room(request, room_id):
+	since = await alast_id(f"chat:{room_id}")  # before reading the data
+	messages = [m async for m in ChatMessage.objects.filter(room_id=room_id)]
+	return render(request, "room.html", {"messages": messages, "since": since})
+```
+
+```html
+{{ since|json_script:"since" }}
+<script type="module">
+	import { Realtime } from "/static/django_asgi_realtime/realtime.js";
+
+	new Realtime("/realtime/").subscribe("chat:42", {
+		since: JSON.parse(document.getElementById("since").textContent),
+		onMessage: (data) => render(data),
+		onGap: () => location.reload(), // or fetch the state again
+	});
+</script>
+```
+
+`last_id()` does the same from sync views. Both return `None` when the backend keeps no history, and `realtime.js` then subscribes without `since`. A message published in between may arrive twice (in the data and replayed), so apply messages idempotently, for example by id.
+
+How each backend knows that nothing was deleted, when it answers `complete: true`:
+
+- `MemoryPubSub` remembers the newest message it pushed out of `HISTORY_SIZE` for each topic.
+- The SQL backends (`SQLitePubSub`, `DatabasePubSub`, `PostgresPubSub` with `MODE = "table"`) delete by age, oldest first, and always keep the newest message: if a message up to `since` is still in the table, nothing after it was deleted.
+- `RedisPubSub` compares `since` with the first entry of the topic's stream, and uses `HISTORY_TTL` to rule out a stream that expired and started again.
+
+When a backend cannot be sure, it answers `complete: false`. From your own views, `await pubsubs[alias].arecover(topic, since, limit=100)` returns the same answer as a `Recovery(messages, complete)`; `ahistory()` returns the messages without checking. A malformed `since` raises `InvalidMessageId` (and gets `invalid since` on the multiplexed endpoint).
 
 ### The JavaScript client
 
@@ -378,10 +424,12 @@ const realtime = new Realtime("/realtime/", {
 realtime.on("open", () => setOnline(true)).on("close", () => setOnline(false));
 
 const room = realtime.subscribe("chat:42", {
+	since: "17", // optional: the id from alast_id() when the page was rendered
 	onMessage: (data, frame) => render(data),
 	onPresence: (users) => renderUsers(users),
 	onError: (error) => console.warn(error.reason), // a refused subscription
-	onJoin: (reply) => {},
+	onJoin: (reply) => {}, // on every (re)subscription: {recovered, complete}
+	onGap: (reply) => reload(), // missed messages could not be replayed
 });
 
 try {
@@ -504,7 +552,7 @@ With more than one process, `MemoryPubSub` will not work: each process would onl
 | `postgres.PostgresPubSub` | A conninfo string. Without it, `DATABASE` | `DATABASE` (`"default"`), `MODE` (`"inline"`, or `"table"` for history), `CHANNEL`, `TABLE`, `CREATE_TABLE`, `BATCH_INTERVAL` (0.002 s), `RETENTION` (3600 s) |
 | `database.DatabasePubSub` | | `DATABASE` (`"default"`), `POLL_INTERVAL` (0.1 s), `BATCH_SIZE` (500), `RETENTION` (86400 s), `TRIM_INTERVAL` (60 s) |
 
-`DatabasePubSub`, and `PostgresPubSub` pointed at a Django database, store messages in a table created by `python manage.py migrate django_asgi_realtime`. With `LOCATION`, `PostgresPubSub` creates it itself. Each alias also accepts `QUEUE_SIZE` (256), next to `BACKEND`: the messages a slow subscriber may have waiting.
+`RETENTION` never deletes the newest message, so recovery can tell what was deleted. `DatabasePubSub`, and `PostgresPubSub` pointed at a Django database, store messages in a table created by `python manage.py migrate django_asgi_realtime`. With `LOCATION`, `PostgresPubSub` creates it itself. Each alias also accepts `QUEUE_SIZE` (256), next to `BACKEND`: the messages a slow subscriber may have waiting.
 
 ### Settings
 
@@ -737,7 +785,7 @@ Each connection has its own reader, an async view never blocks another, and sync
 ### Rolling deployments and reconnections
 
 - **Shutdown.** No ASGI server notifies the application before closing WebSockets: Uvicorn closes them with 1012, Hypercorn waits for the client to leave, and Granian and Daphne cut them off without a close frame.
-- **Reconnection.** `realtime.js` reconnects with exponential backoff and full jitter, so thousands of browsers do not come back in the same second. On reconnect it sends `since` and recovers what it missed if the backend keeps history.
+- **Reconnection.** `realtime.js` reconnects with exponential backoff and full jitter, so thousands of browsers do not come back in the same second. On reconnect it sends `since` and recovers what it missed if the backend keeps history, or calls `onGap` when it cannot.
 - **Gradual rollout.** Restart processes one at a time: with `least_conn`, the reopened connections go to the processes that are still running.
 
 ### Monitoring

@@ -12,7 +12,7 @@
 //
 // The connection reconnects by itself (exponential backoff with jitter) and
 // re-subscribes with the id of the last message seen, so the server can
-// replay what was missed while offline.
+// replay what was missed while offline. If it cannot, onGap is called.
 
 const SUBPROTOCOL = "django-asgi-realtime.v1";
 
@@ -52,16 +52,22 @@ export class Presence {
 }
 
 export class Subscription {
-	constructor(realtime, topic, { onMessage, onPresence, onError, onJoin } = {}) {
+	constructor(realtime, topic, { since, onMessage, onPresence, onError, onJoin, onGap } = {}) {
 		this.realtime = realtime;
 		this.topic = topic;
 		this.onMessage = onMessage ?? (() => {});
 		this.onPresence = onPresence ?? (() => {});
 		this.onError = onError ?? ((error) => console.error(error));
 		// Called on every (re)subscription with the server's reply, e.g.
-		// {recovered: 3} after replaying 3 messages missed while offline.
+		// {recovered: 3, complete: true} after replaying 3 messages missed
+		// while offline.
 		this.onJoin = onJoin ?? (() => {});
-		this.lastId = null;
+		// Called when missed messages could not be replayed (too many, or
+		// already deleted): reload the state, live messages keep coming.
+		this.onGap = onGap ?? (() => {});
+		// The last message id seen. Pass the server's alast_id() as `since`
+		// to also get what was published between rendering and subscribing.
+		this.lastId = since ?? null;
 		this.presence = new Presence();
 		this.active = true;
 		this.ready = new Promise((resolve, reject) => {
@@ -91,6 +97,7 @@ export class Subscription {
 			.then((response) => {
 				this._resolveReady(response);
 				this.onJoin(response);
+				if (response.complete === false) this.onGap(response);
 			})
 			.catch((error) => {
 				if (error.disconnected) return; // retried after reconnecting

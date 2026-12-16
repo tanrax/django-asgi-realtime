@@ -30,7 +30,7 @@ from django.db import connections
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from ..base import BasePubSub, Message
+from ..base import BasePubSub, Message, parse_integer_id
 
 logger = logging.getLogger("django_asgi_realtime.pubsub")
 
@@ -77,7 +77,8 @@ class PostgresPubSub(BasePubSub):
 	  with ``LOCATION`` (a database Django does not manage) and to False with
 	  ``DATABASE``, where ``manage.py migrate django_asgi_realtime`` creates it.
 	- ``BATCH_INTERVAL``: seconds to collect messages before a NOTIFY (0.002).
-	- ``RETENTION``: seconds stored messages are kept (3600).
+	- ``RETENTION``: seconds stored messages are kept (3600). The newest
+	  message is always kept, so recovery can tell what was trimmed.
 	"""
 
 	def __init__(self, alias: str, params: dict[str, Any]) -> None:
@@ -217,8 +218,9 @@ class PostgresPubSub(BasePubSub):
 				self._last_cleanup = time.monotonic()
 				await conn.execute(
 					sql.SQL(
-						"DELETE FROM {} WHERE created_at < now() - make_interval(secs => %s)"
-					).format(sql.Identifier(self.table)),
+						"DELETE FROM {table} WHERE created_at < now() - make_interval(secs => %s)"
+						" AND id < (SELECT MAX(id) FROM {table})"
+					).format(table=sql.Identifier(self.table)),
 					(self.retention,),
 				)
 		self.stats["transactions"] += 1
@@ -305,16 +307,43 @@ class PostgresPubSub(BasePubSub):
 
 	# History and shutdown.
 
+	async def _last_id(self, topic: str) -> str:
+		row = await self._fetchone(
+			sql.SQL("SELECT COALESCE(MAX(id), 0) FROM {}").format(
+				sql.Identifier(self.table)
+			),
+			(),
+		)
+		return str(row[0])
+
+	async def _history_intact(self, topic: str, since: str) -> bool:
+		# See DatabasePubSub._history_intact().
+		row = await self._fetchone(
+			sql.SQL(
+				"SELECT EXISTS (SELECT 1 FROM {table} WHERE id <= %s)"
+				" OR NOT EXISTS (SELECT 1 FROM {table})"
+			).format(table=sql.Identifier(self.table)),
+			(parse_integer_id(since) + 1,),
+		)
+		return bool(row[0])
+
+	async def _fetchone(self, query: sql.Composed, params: tuple[Any, ...]) -> Any:
+		conn = await self._connection()
+		async with self._conn_lock:
+			cursor = await conn.execute(query, params)
+			return await cursor.fetchone()
+
 	async def ahistory(self, topic: str, since: str, limit: int = 100) -> list[Message]:
 		if self.mode != "table":
 			return await super().ahistory(topic, since, limit)
+		after = parse_integer_id(since)
 		conn = await self._connection()
 		async with self._conn_lock:
 			cursor = await conn.execute(
 				sql.SQL(
 					"SELECT id, payload FROM {} WHERE topic = %s AND id > %s ORDER BY id LIMIT %s"
 				).format(sql.Identifier(self.table)),
-				(topic, int(since), limit),
+				(topic, after, limit),
 			)
 			rows = await cursor.fetchall()
 		return [

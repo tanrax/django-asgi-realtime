@@ -13,11 +13,11 @@ import time
 from datetime import timedelta
 from typing import Any
 
-from django.db.models import Max
+from django.db.models import Max, Subquery
 from django.utils import timezone
 
 from ...models import PubSubMessage
-from ..base import BasePubSub, Message
+from ..base import BasePubSub, Message, parse_integer_id
 
 
 class DatabasePubSub(BasePubSub):
@@ -27,7 +27,8 @@ class DatabasePubSub(BasePubSub):
 	- ``DATABASE``: Django database alias (``"default"``).
 	- ``POLL_INTERVAL``: seconds between polls (0.1).
 	- ``BATCH_SIZE``: rows fetched per poll at most (500).
-	- ``RETENTION``: seconds messages are kept (86400).
+	- ``RETENTION``: seconds messages are kept (86400). The newest message is
+	  always kept, so recovery can tell what was trimmed.
 	- ``TRIM_INTERVAL``: seconds between deletions of old messages (60).
 	"""
 
@@ -90,10 +91,30 @@ class DatabasePubSub(BasePubSub):
 
 	async def _trim(self) -> None:
 		cutoff = timezone.now() - timedelta(seconds=self.retention)
-		await self._messages.filter(created_at__lt=cutoff).adelete()
+		# Keep the newest message: see _history_intact().
+		newest = self._messages.order_by("-id").values("id")[:1]
+		await self._messages.filter(
+			created_at__lt=cutoff, id__lt=Subquery(newest)
+		).adelete()
+
+	async def _last_id(self, topic: str) -> str:
+		latest = (await self._messages.aaggregate(latest=Max("id")))["latest"]
+		return str(latest or 0)
+
+	async def _history_intact(self, topic: str, since: str) -> bool:
+		# Ids are shared by all topics and never reused, and trimming removes
+		# the oldest rows first: if a row up to since + 1 survives, nothing
+		# newer was trimmed. Trimming always keeps the newest row, so an empty
+		# table means nothing was ever published (or it was emptied by hand).
+		up_to = parse_integer_id(since) + 1
+		return (
+			await self._messages.filter(id__lte=up_to).aexists()
+			or not await self._messages.aexists()
+		)
 
 	async def ahistory(self, topic: str, since: str, limit: int = 100) -> list[Message]:
-		rows = self._messages.filter(topic=topic, id__gt=int(since)).order_by("id")
+		after = parse_integer_id(since)
+		rows = self._messages.filter(topic=topic, id__gt=after).order_by("id")
 		return [
 			Message(topic, json.loads(payload), str(message_id))
 			async for message_id, payload in rows.values_list("id", "payload")[:limit]

@@ -31,7 +31,7 @@ await Promise.all([aRoom.ready, bRoom.ready]);
 await until(() => bPresence.length === 1 && bPresence[0].metas.length === 2);
 result.presence = bPresence.map((user) => [user.key, user.metas.length]);
 
-await aRoom.publish({ text: "one" });
+const aRoomIds = [(await aRoom.publish({ text: "one" })).id];
 await until(() => bMessages.length === 1);
 
 // The network drops b's connection; a keeps publishing meanwhile.
@@ -41,8 +41,40 @@ await aRoom.publish({ text: "two" });
 await until(() => bJoins.length === 2);
 await aRoom.publish({ text: "three" });
 await until(() => bMessages.length === 3);
-result.messages = bMessages;
+result.messages = [...bMessages];
 result.rejoin = bJoins[1];
+
+// A page rendered after "one" passes its id as `since`: it gets what was
+// published before it subscribed.
+const cMessages = [];
+const c = new Realtime(url, { minDelay: 50 });
+const cRoom = c.subscribe("chat:e2e", {
+	since: aRoomIds[0],
+	onMessage: (data) => cMessages.push(data.text),
+});
+result.since = await cRoom.ready;
+await until(() => cMessages.length === 2);
+result.sinceMessages = [...cMessages];
+c.close();
+
+// More missed messages than HISTORY_LIMIT (100): none is replayed, onGap
+// tells the page to reload, and live messages keep coming.
+const first = await aRoom.publish({ text: "seen" });
+for (let index = 0; index < 101; index++) await aRoom.publish({ text: `missed ${index}` });
+const dMessages = [];
+const dGaps = [];
+const d = new Realtime(url, { minDelay: 50 });
+const dRoom = d.subscribe("chat:e2e", {
+	since: first.id,
+	onMessage: (data) => dMessages.push(data.text),
+	onGap: (reply) => dGaps.push(reply),
+});
+await dRoom.ready;
+await aRoom.publish({ text: "live" });
+await until(() => dMessages.length === 1);
+result.gaps = dGaps;
+result.afterGap = dMessages;
+d.close();
 
 for (const topic of ["chat:private", "nope:1"]) {
 	try {

@@ -33,7 +33,11 @@ def test_js_client_end_to_end():
 	result = json.loads(completed.stdout.strip().splitlines()[-1])
 	assert result["presence"] == [["anonymous", 2]]
 	assert result["messages"] == ["one", "two", "three"]
-	assert result["rejoin"] == {"recovered": 1}
+	assert result["rejoin"] == {"recovered": 1, "complete": True}
+	assert result["since"] == {"recovered": 2, "complete": True}
+	assert result["sinceMessages"] == ["two", "three"]
+	assert result["gaps"] == [{"recovered": 0, "complete": False}]
+	assert result["afterGap"] == ["live"]
 	assert result["chat:private"] == "unauthorized"
 	assert result["nope:1"] == "unknown topic"
 	assert result["notSubscribed"] == "not subscribed"

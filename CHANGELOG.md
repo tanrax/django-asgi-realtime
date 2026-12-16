@@ -2,6 +2,25 @@
 
 All notable changes to django-asgi-realtime are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## 1.2.0 (2026-12-16)
+
+### Added
+
+- Recovery now says whether it is complete. The reply to a `subscribe` with `since` is `{"recovered": N, "complete": true}`, or `{"recovered": 0, "complete": false}` when some missed messages can no longer be replayed. On a topic without history it is `{"recovered": null, "complete": false}`.
+- `realtime.js`: an `onGap(reply)` handler, called when missed messages could not be replayed (reload the state there), and a `since` option for the first subscription.
+- `alast_id(topic)` and `last_id(topic)` in `django_asgi_realtime.pubsub`: the id to pass as `since` from a rendered page, so messages published between rendering and subscribing are not lost. `None` when the backend keeps no history.
+- `BasePubSub.arecover(topic, since, limit)`, which returns a `Recovery(messages, complete)`, and `BasePubSub.alast_id(topic)`. Backends implement `_last_id()` and `_history_intact()`.
+- `InvalidMessageId`, raised by `ahistory()` and `arecover()` for an id the backend could never have produced.
+
+### Fixed
+
+- Recovery could lose messages without telling anyone. With more than `HISTORY_LIMIT` missed messages, the client got the oldest ones and then the live ones, with a gap in between and a reply that looked complete; when retention (`RETENTION`, `HISTORY_SIZE`, `HISTORY_TTL`) had already deleted some, the gap was silent too. Now nothing is replayed and the reply says `complete: false`.
+- A malformed `since` made the multiplexed endpoint log an exception and answer `internal error`. It now answers `invalid since`.
+
+### Changed
+
+- `RETENTION` in `SQLitePubSub`, `DatabasePubSub` and `PostgresPubSub` never deletes the newest message: recovery needs it to tell whether anything after `since` was deleted.
+
 ## 1.1.1 (2026-12-16)
 
 ### Changed

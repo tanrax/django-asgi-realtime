@@ -23,7 +23,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from ..base import BasePubSub, Message
+from ..base import BasePubSub, Message, parse_integer_id
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS realtime_message (
@@ -47,7 +47,8 @@ class SQLitePubSub(BasePubSub):
 
 	- ``POLL_INTERVAL``: seconds between ``data_version`` checks (0.005).
 	- ``BATCH_SIZE``: rows read per query at most (1000).
-	- ``RETENTION``: seconds messages are kept (3600).
+	- ``RETENTION``: seconds messages are kept (3600). The newest message is
+	  always kept, so recovery can tell what was trimmed.
 	- ``TRIM_INTERVAL``: seconds between deletions of old messages (60).
 	- ``BUSY_TIMEOUT``: seconds to wait for the write lock (5).
 	"""
@@ -148,7 +149,8 @@ class SQLitePubSub(BasePubSub):
 			if time.monotonic() - self._last_trim > self.trim_interval:
 				self._last_trim = time.monotonic()
 				self._writer.execute(
-					"DELETE FROM realtime_message WHERE created_at < ?",
+					"DELETE FROM realtime_message WHERE created_at < ?"
+					" AND id < (SELECT MAX(id) FROM realtime_message)",
 					(now - self.retention,),
 				)
 			self._writer.execute("COMMIT")
@@ -214,8 +216,26 @@ class SQLitePubSub(BasePubSub):
 
 	# History and shutdown.
 
+	async def _last_id(self, topic: str) -> str:
+		return str(await self._run(self._latest_id_sync))
+
+	async def _history_intact(self, topic: str, since: str) -> bool:
+		# See DatabasePubSub._history_intact().
+		return await self._run(self._history_intact_sync, parse_integer_id(since) + 1)
+
+	def _history_intact_sync(self, message_id: int) -> bool:
+		self._open_sync()
+		assert self._reader is not None
+		row = self._reader.execute(
+			"SELECT EXISTS (SELECT 1 FROM realtime_message WHERE id <= ?)"
+			" OR NOT EXISTS (SELECT 1 FROM realtime_message)",
+			(message_id,),
+		).fetchone()
+		return bool(row[0])
+
 	async def ahistory(self, topic: str, since: str, limit: int = 100) -> list[Message]:
-		rows = await self._run(self._history_sync, topic, int(since), limit)
+		after = parse_integer_id(since)
+		rows = await self._run(self._history_sync, topic, after, limit)
 		return [
 			Message(topic, json.loads(payload), str(message_id))
 			for message_id, payload in rows

@@ -1,6 +1,6 @@
 [project]
 name = "django-asgi-realtime"
-version = "1.1.1"
+version = "1.2.0"
 description = "WebSockets built into Django's request cycle, without Channels or Daphne: views in urls.py, pub/sub, topics, presence."
 readme = "README.md"
 requires-python = ">=3.12"

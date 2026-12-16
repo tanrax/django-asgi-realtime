@@ -3,14 +3,28 @@
 import asyncio
 import json
 import logging
+import re
 from typing import Any
 
 import redis.asyncio as redis
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ResponseError
 
-from ..base import BasePubSub, Message
+from ..base import BasePubSub, InvalidMessageId, Message
+
+STREAM_ID = re.compile(r"^([0-9]{1,20})-([0-9]{1,20})$")
+MAX_SEQUENCE = 2**64 - 1
 
 logger = logging.getLogger("django_asgi_realtime.pubsub")
+
+
+def parse_stream_id(message_id: str) -> tuple[int, int]:
+	"""``"<milliseconds>-<sequence>"`` as a tuple that sorts like Redis does."""
+	match = STREAM_ID.match(message_id) if isinstance(message_id, str) else None
+	if match is None or max(int(match[1]), int(match[2])) > MAX_SEQUENCE:
+		raise InvalidMessageId(message_id)
+	return int(match[1]), int(match[2])
+
 
 # Append to the topic's stream and publish "<stream id>\n<payload>" atomically,
 # so live messages and replayed ones share the same ids.
@@ -91,9 +105,47 @@ class RedisPubSub(BasePubSub):
 			message_id, _, payload = message["data"].decode().partition("\n")
 			self._dispatch_payload(topic, payload, message_id or None)
 
+	async def _now(self) -> int:
+		"""Redis' clock in milliseconds, the one stream ids come from."""
+		seconds, microseconds = await self._redis.time()
+		return seconds * 1000 + microseconds // 1000
+
+	async def _last_id(self, topic: str) -> str:
+		entries = await self._redis.xrevrange(self._stream(topic), count=1)
+		if entries:
+			return entries[0][0].decode()
+		# No stream yet: any id Redis generates from now on is greater.
+		return f"{await self._now() - 1}-{MAX_SEQUENCE}"
+
+	async def _history_intact(self, topic: str, since: str) -> bool:
+		after = parse_stream_id(since)
+		# A stream expires HISTORY_TTL after its last publish, so one published
+		# to after ``since`` cannot have expired before since + HISTORY_TTL.
+		ttl_ends = after[0] + self.history_ttl * 1000
+		try:
+			info = await self._redis.xinfo_stream(self._stream(topic))
+		except ResponseError as error:
+			if "no such key" not in str(error).lower():
+				raise
+			# No stream: nothing was published, or it expired. Only the
+			# first is possible while the TTL window is open.
+			return await self._now() < ttl_ends
+		first = info.get("first-entry")
+		if first and parse_stream_id(first[0].decode()) <= after:
+			# Trimming removes the oldest entries first.
+			return True
+		# Everything stored is newer than ``since``: complete if no entry was
+		# ever trimmed from this stream and no older stream (that expired)
+		# could have held messages after ``since``.
+		if info.get("entries-added") != info["length"]:
+			return False
+		started = parse_stream_id(first[0].decode())[0] if first else after[0]
+		return started < ttl_ends
+
 	async def ahistory(self, topic: str, since: str, limit: int = 100) -> list[Message]:
 		if not self.supports_history:
 			return await super().ahistory(topic, since, limit)
+		parse_stream_id(since)
 		entries = await self._redis.xrange(
 			self._stream(topic), min=f"({since}", count=limit
 		)

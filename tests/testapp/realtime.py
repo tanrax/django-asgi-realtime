@@ -29,3 +29,14 @@ class Counter(Topic):
 
 	async def authorize(self, user: User, topic: str, params: dict[str, Any]) -> bool:
 		return params["counter_id"] < 1000
+
+
+@register
+class Feed(Topic):
+	"""Live only: reconnecting clients cannot recover what they missed."""
+
+	pattern = "feed:<int:feed_id>"
+	history = False
+
+	async def authorize(self, user: User, topic: str, params: dict[str, Any]) -> bool:
+		return True

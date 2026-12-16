@@ -24,8 +24,13 @@ Server to client::
 
 ``since`` is the id of the last message the client saw: missed messages are
 replayed (when the topic and backend keep history) before live ones, without
-duplicates. Invalid JSON closes with 1007, binary frames with 1003, and a
-subscriber that falls too far behind with 1013 (reconnect and recover).
+duplicates. The reply then says ``{"recovered": 2, "complete": true}``. With
+``"complete": false`` some of them could not be replayed (more than
+HISTORY_LIMIT, or deleted by retention) and none is: the client must reload
+its state. A malformed ``since`` is refused with ``invalid since``.
+
+Invalid JSON closes with 1007, binary frames with 1003, and a subscriber that
+falls too far behind with 1013 (reconnect and recover).
 """
 
 import asyncio
@@ -40,7 +45,14 @@ from django.http import HttpRequest
 from .conf import realtime_setting
 from .decorators import websocket
 from .presence import presence_trackers
-from .pubsub import BasePubSub, Message, Subscription, SubscriptionOverflow, pubsubs
+from .pubsub import (
+	BasePubSub,
+	InvalidMessageId,
+	Message,
+	Subscription,
+	SubscriptionOverflow,
+	pubsubs,
+)
 from .topics import Topic, User, registry
 from .websocket import CloseCode, WebSocket
 
@@ -83,16 +95,21 @@ class ActiveSubscription:
 		self.subscription = self.backend.subscribe(self.name)
 		await self.subscription.__aenter__()
 		missed: list[Message] = []
-		can_recover = self.topic.history and self.backend.supports_history
-		if since is not None and can_recover:
-			missed = await self.backend.ahistory(
-				self.name, str(since), realtime_setting("HISTORY_LIMIT")
-			)
-		await self.session.reply(
-			ref,
-			"ok",
-			{"recovered": len(missed) if since is not None and can_recover else None},
-		)
+		response: dict[str, Any] = {"recovered": None}
+		if since is not None:
+			if self.topic.history and self.backend.supports_history:
+				try:
+					recovery = await self.backend.arecover(
+						self.name, since, realtime_setting("HISTORY_LIMIT")
+					)
+				except InvalidMessageId:
+					raise ProtocolError("invalid since") from None
+				missed = recovery.messages
+				response = {"recovered": len(missed), "complete": recovery.complete}
+			else:
+				# Asked to recover, but nothing is kept: messages may be lost.
+				response = {"recovered": None, "complete": False}
+		await self.session.reply(ref, "ok", response)
 		for message in missed:
 			await self.session.send_message(message)
 		seen = {message.id for message in missed}
@@ -223,12 +240,17 @@ class MultiplexSession:
 		if resolved is None:
 			raise ProtocolError("unknown topic")
 		topic, params = resolved
+		since = request.get("since")
+		if isinstance(since, int) and not isinstance(since, bool):
+			since = str(since)
+		if since is not None and not isinstance(since, str):
+			raise ProtocolError("invalid since")
 		if not await topic.authorize(self.user, name, params):
 			raise ProtocolError("unauthorized")
 		subscription = ActiveSubscription(self, name, topic, params)
 		self.subscriptions[name] = subscription
 		try:
-			await subscription.start(request.get("since"), ref)
+			await subscription.start(since, ref)
 		except BaseException:
 			self.subscriptions.pop(name, None)
 			await subscription.stop()

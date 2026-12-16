@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import json
 import logging
+import re
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Coroutine
@@ -20,6 +21,8 @@ from ..stats import counters
 logger = logging.getLogger("django_asgi_realtime.pubsub")
 
 MAX_TOPIC_LENGTH = 255
+# Integer ids of the memory and SQL backends; 18 digits always fit a bigint.
+INTEGER_ID = re.compile(r"^[0-9]{1,18}$")
 
 
 @dataclass(frozen=True)
@@ -50,6 +53,37 @@ class Message:
 			f'{{"op":"message","topic":{json.dumps(self.topic)},'
 			f'"id":{json.dumps(self.id)},"data":{self.json}}}'
 		)
+
+
+@dataclass(frozen=True)
+class Recovery:
+	"""
+	What ``arecover()`` found after an id.
+
+	``complete`` is True when ``messages`` are all the messages published
+	after that id. When the backend cannot prove it (more than ``limit``
+	messages, or retention may have deleted some), ``complete`` is False and
+	``messages`` is empty: a partial replay would leave a silent gap, so the
+	client should reload its state instead.
+	"""
+
+	messages: list[Message]
+	complete: bool
+
+
+class InvalidMessageId(ValueError):
+	"""A message id that this backend could never have produced."""
+
+	def __init__(self, message_id: Any) -> None:
+		super().__init__(f"{message_id!r} is not a valid message id.")
+		self.message_id = message_id
+
+
+def parse_integer_id(message_id: str) -> int:
+	"""The integer behind an id of the memory and SQL backends."""
+	if not isinstance(message_id, str) or not INTEGER_ID.match(message_id):
+		raise InvalidMessageId(message_id)
+	return int(message_id)
 
 
 class SubscriptionOverflow(Exception):
@@ -179,8 +213,35 @@ class BasePubSub(ABC):
 		return Subscription(self, topic, queue_size or self.queue_size)
 
 	async def ahistory(self, topic: str, since: str, limit: int = 100) -> list[Message]:
-		"""Messages published to ``topic`` after the one with id ``since``."""
+		"""
+		Messages published to ``topic`` after the one with id ``since``, oldest
+		first and at most ``limit``. Raise InvalidMessageId for a malformed id.
+		"""
 		raise NotImplementedError(f"{type(self).__name__} does not keep history.")
+
+	async def arecover(self, topic: str, since: str, limit: int = 100) -> Recovery:
+		"""
+		Every message published to ``topic`` after ``since``, or none and
+		``complete=False`` if some of them can no longer be replayed.
+		"""
+		if not self.supports_history:
+			return Recovery([], complete=False)
+		messages = await self.ahistory(topic, since, limit + 1)
+		# Checked after reading: a trim in between can only make the answer
+		# more cautious, never hide a gap.
+		if len(messages) > limit or not await self._history_intact(topic, since):
+			return Recovery([], complete=False)
+		return Recovery(messages, complete=True)
+
+	async def alast_id(self, topic: str) -> str | None:
+		"""
+		An id to recover from later: ``arecover(topic, id)`` then returns what
+		is published to ``topic`` after this call. None without history.
+		"""
+		validate_topic(topic)
+		if not self.supports_history:
+			return None
+		return await self._last_id(topic)
 
 	async def aclose(self) -> None:
 		self.closed = True
@@ -197,6 +258,17 @@ class BasePubSub(ABC):
 	@abstractmethod
 	async def _publish(self, topic: str, payload: str) -> str | None:
 		"""Send an already-encoded JSON payload to the broker."""
+
+	async def _last_id(self, topic: str) -> str:
+		"""See alast_id(); only called when the backend keeps history."""
+		raise NotImplementedError
+
+	async def _history_intact(self, topic: str, since: str) -> bool:
+		"""
+		Is every message published to ``topic`` after ``since`` still stored?
+		Answer False when unsure: the client then reloads its state.
+		"""
+		return False
 
 	async def _listen(self, topic: str) -> None:  # noqa: B027
 		"""The first local subscription to ``topic`` was created."""
