@@ -81,6 +81,10 @@ In development, `python manage.py runserver` already serves WebSockets, with Uvi
 
 For production, see [Deployment](#deployment).
 
+### Quick start tutorial
+
+[A real-time chat in Django, without Channels](https://en.andros.dev/blog/877489ba/a-real-time-chat-in-django-without-channels/) builds a chat step by step with `realtime.js`: rooms, private rooms between two users and presence, with SQLite as the pub/sub. The full code is in [django-asgi-realtime-demo-chat](https://github.com/tanrax/django-asgi-realtime-demo-chat), ready to run with `docker compose up`.
+
 ## Usage
 
 ### Events in a view: connect, message and disconnect
