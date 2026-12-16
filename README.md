@@ -920,6 +920,15 @@ uv run pytest                           # everything: backends and real servers
 
 The JavaScript client test needs Node.js 22 or later.
 
+To release a version, update `version` in `pyproject.toml` and `__version__` in `src/django_asgi_realtime/__init__.py`, add its section to `CHANGELOG.md` and push a tag:
+
+```sh
+git tag v1.2.0
+git push origin v1.2.0
+```
+
+GitHub Actions runs the tests, checks that the tag matches the version and has a changelog section, publishes to PyPI and creates the GitHub release with those notes.
+
 ## Contributing
 
 Contributions are welcome! Please see the [contribution guidelines](https://git.andros.dev/andros/contribute) for instructions on how to submit issues or pull requests.

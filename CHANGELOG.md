@@ -2,6 +2,13 @@
 
 All notable changes to django-asgi-realtime are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## 1.1.1 (2026-12-16)
+
+### Changed
+
+- Releases are published by GitHub Actions when a `vX.Y.Z` tag is pushed: the tests run against Redis and PostgreSQL, the package goes to PyPI with Trusted Publishing and the release appears on GitHub with its notes from this file.
+- README: a Contributing section and how to release a new version.
+
 ## 1.1.0 (2026-12-16)
 
 ### Added
