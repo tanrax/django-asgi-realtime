@@ -19,7 +19,7 @@ from django.utils.module_loading import import_string
 
 from .conf import realtime_setting
 from .connection import Connection, Limits, shutdown_connections
-from .decorators import get_websocket_view
+from .decorators import get_websocket_limits, get_websocket_view
 from .origin import is_origin_allowed
 from .presence import presence_trackers
 from .pubsub import pubsubs
@@ -133,13 +133,15 @@ class WebSocketHandler(BaseHandler):
 			raise Http404("No websocket view is mounted at this URL.")
 		if not is_origin_allowed(request):
 			raise PermissionDenied("Origin not allowed.")
+		connection: Connection = request.websocket_connection  # type: ignore[attr-defined]
+		if limits := get_websocket_limits(callback):
+			connection.configure(**limits)
 		for middleware_method in self._view_middleware:
 			response = await middleware_method(
 				request, callback, callback_args, callback_kwargs
 			)
 			if response:
 				return response
-		connection: Connection = request.websocket_connection  # type: ignore[attr-defined]
 		with contextlib.suppress(WebSocketDisconnect):
 			await connection.run_view(
 				view(request, connection.websocket, *callback_args, **callback_kwargs)
@@ -162,7 +164,10 @@ class RealtimeASGIHandler(ASGIHandler):
 		super().__init__()
 		self.websocket_handler = WebSocketHandler()
 		self.websocket_fallback = websocket_fallback
-		self.sync_executors = ExecutorPool(realtime_setting("THREAD_POOL_SIZE"))
+		self.sync_executors = ExecutorPool(
+			realtime_setting("THREAD_POOL_SIZE"),
+			realtime_setting("DATABASE_CHECK_INTERVAL"),
+		)
 
 	async def __call__(self, scope: Message, receive: Receive, send: Send) -> None:
 		if scope["type"] == "websocket":
@@ -196,6 +201,7 @@ class RealtimeASGIHandler(ASGIHandler):
 		request = self.websocket_request_class(scope)
 		request.websocket = connection.websocket
 		request.websocket_connection = connection
+		connection.request = request
 
 		async def serve() -> HttpResponseBase:
 			response = await self.websocket_handler.get_response_async(request)

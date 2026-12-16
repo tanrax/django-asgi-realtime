@@ -14,6 +14,9 @@ from typing import Any, Self
 
 from django.core.serializers.json import DjangoJSONEncoder
 
+from ..signals import subscription_overflowed
+from ..stats import counters
+
 logger = logging.getLogger("django_asgi_realtime.pubsub")
 
 MAX_TOPIC_LENGTH = 255
@@ -86,6 +89,7 @@ class Subscription:
 		self.topic = topic
 		self._queue: asyncio.Queue[Message | None] = asyncio.Queue(queue_size)
 		self.overflowed = False
+		self._overflow_reported = False
 		self._active = False
 
 	async def __aenter__(self) -> Self:
@@ -112,6 +116,11 @@ class Subscription:
 
 	async def __anext__(self) -> Message:
 		if self.overflowed and self._queue.empty():
+			if not self._overflow_reported:
+				self._overflow_reported = True
+				await subscription_overflowed.asend_robust(
+					sender=type(self.backend), backend=self.backend, topic=self.topic
+				)
 			raise SubscriptionOverflow(self.topic)
 		message = await self._queue.get()
 		if message is None:
@@ -126,6 +135,7 @@ class Subscription:
 			self._queue.put_nowait(message)
 		except asyncio.QueueFull:
 			self.overflowed = True
+			counters.subscriptions_overflowed += 1
 
 	def end(self) -> None:
 		"""Stop iteration (the backend is closing)."""

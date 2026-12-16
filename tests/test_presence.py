@@ -137,3 +137,38 @@ async def test_members_of_a_silent_node_expire(two_nodes):
 	# Then
 	assert keys(left["leaves"]) == {"ada": 1}
 	assert b.list("room") == {}
+
+
+@pytest.mark.parametrize(
+	"tracked, expected",
+	[
+		pytest.param([], 0, id="nobody"),
+		pytest.param([("a", "tab-1", "ada")], 1, id="one-connection"),
+		pytest.param(
+			[("a", "tab-1", "ada"), ("b", "tab-2", "ada")], 1, id="one-user-two-nodes"
+		),
+		pytest.param(
+			[("a", "tab-1", "ada"), ("a", "tab-2", "ada"), ("b", "tab-3", "bob")],
+			2,
+			id="two-users",
+		),
+	],
+)
+async def test_count_counts_users_across_nodes(two_nodes, tracked, expected):
+	# Given
+	nodes = dict(zip(("a", "b"), two_nodes, strict=True))
+	await nodes["a"].watch("room")
+	for node, ref, key in tracked:
+		await nodes[node].track("room", ref, key, {})
+
+	# When
+	await wait_until(
+		lambda: (
+			sum(len(m["metas"]) for m in nodes["a"].list("room").values())
+			== len(tracked)
+		)
+	)
+	count = nodes["a"].count("room")
+
+	# Then
+	assert count == expected

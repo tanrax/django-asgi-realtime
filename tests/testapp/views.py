@@ -3,6 +3,7 @@ import time
 
 from asgiref.sync import sync_to_async
 from django.core.exceptions import PermissionDenied
+from django.db import DatabaseError, connections
 from django.http import Http404, HttpRequest, HttpResponse
 
 from django_asgi_realtime.decorators import websocket
@@ -96,6 +97,18 @@ async def busy(request: HttpRequest, websocket: WebSocket) -> None:
 		events.append("busy-stopped")
 
 
+@websocket(message_rate=1, message_burst=2)
+async def limited(request: HttpRequest, websocket: WebSocket) -> None:
+	"""An echo whose own limit is stricter than the project's."""
+	await echo.websocket_view(request, websocket)
+
+
+@websocket(heartbeat_interval=0.02, heartbeat_timeout=0.1)
+async def watched(request: HttpRequest, websocket: WebSocket) -> None:
+	"""A busy view with its own heartbeat timeout."""
+	await busy.websocket_view(request, websocket)
+
+
 @websocket
 async def ticker(request: HttpRequest, websocket: WebSocket) -> None:
 	"""Push ticks from a sibling task while the view keeps reading."""
@@ -150,3 +163,22 @@ async def slow_sync(request: HttpRequest, websocket: WebSocket) -> None:
 	async for command in websocket.iter_text():
 		await sync_to_async(time.sleep)(float(command))
 		await websocket.send_text("done")
+
+
+def backend_pid(alias: str) -> int:
+	with connections[alias].cursor() as cursor:
+		cursor.execute("SELECT pg_backend_pid()")
+		return cursor.fetchone()[0]
+
+
+@websocket
+async def database_pid(request: HttpRequest, websocket: WebSocket) -> None:
+	"""For each alias received, the PID of the server process behind it."""
+	await websocket.accept()
+	async for alias in websocket.iter_text():
+		try:
+			pid = await sync_to_async(backend_pid)(alias)
+		except DatabaseError as error:
+			await websocket.send_json({"error": type(error).__name__})
+		else:
+			await websocket.send_json({"pid": pid})

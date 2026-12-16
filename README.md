@@ -6,7 +6,7 @@
 
 WebSockets built into Django, without Django Channels or Daphne.
 
-WebSocket views live in `urls.py` and go through your usual middleware, session and authentication. It includes a pub/sub configured like `CACHES`, multiplexed topics with authorization and presence, a test client, `runserver` with WebSockets and a JavaScript client.
+WebSocket views live in `urls.py` and go through your usual middleware, session and authentication. It includes a pub/sub configured like `CACHES`, multiplexed topics with authorization and presence, per-connection limits, signals and counters for monitoring, a test client, `runserver` with WebSockets and a JavaScript client.
 
 ```sh
 pip install "django-asgi-realtime[server]"
@@ -144,6 +144,8 @@ A WebSocket view is an `async def` that receives the request, the `websocket` an
 | `state`, `close_code`, `close_reason`, `path`, `subprotocol`, `subprotocols` | The connection's state |
 
 Close codes are in `django_asgi_realtime.websocket.CloseCode` (`NORMAL`, `GOING_AWAY`, `POLICY_VIOLATION`, `TRY_AGAIN_LATER`...). Sending to a client that already left raises `WebSocketDisconnect`, with `code` and `reason`.
+
+The server closes a connection on its own when a [limit](#settings) is exceeded: 1009 for a frame larger than `MAX_MESSAGE_SIZE`, 1008 for a client faster than `MESSAGE_RATE`, 1013 when the view or the client does not keep up (`INBOX_SIZE`, `BACKPRESSURE_TIMEOUT`) and 1001 when `HEARTBEAT_TIMEOUT` expires.
 
 ### Refusing a connection
 
@@ -457,6 +459,7 @@ class LobbyConsumer(WebSocketConsumer):
 
 - `track(topic, ref, key, meta)` adds a connection (`ref`) to a user (`key`). Calling it again with the same `ref` updates its `meta`.
 - `untrack(topic, ref)` removes it, and `list(topic)` returns everyone, grouped by `key`: `{"42": {"metas": [{"ref": ..., "tab": "home"}]}}`.
+- `count(topic)` returns how many keys are present, so a user with three tabs counts once. Like `list()`, it only knows the topics this process follows, through `track()` or `watch()`.
 - `await watch(topic)` returns an `asyncio.Queue` of `{"joins": ..., "leaves": ...}` changes; release it with `unwatch(topic, queue)`.
 - Every process sends its full list every `PRESENCE_INTERVAL` seconds (5); a process that stays silent for three intervals is dropped, so a crashed server does not leave ghosts.
 
@@ -516,6 +519,8 @@ REALTIME = {"THREAD_POOL_SIZE": 16, "MAX_MESSAGE_SIZE": 256 * 1024}
 | `CHECK_ORIGIN` | `True` | Validates `Origin` against `ALLOWED_HOSTS` and `CSRF_TRUSTED_ORIGINS` |
 | `ALLOW_MISSING_ORIGIN` | `True` | Accepts clients that send no `Origin` (non-browser clients; browsers always send it) |
 | `MAX_MESSAGE_SIZE` | 1 MiB | Largest frame accepted. Larger ones close the connection with 1009 |
+| `MESSAGE_RATE` | `None` | Frames per second a client may send on average. Faster clients are closed with 1008. `None` disables the limit |
+| `MESSAGE_BURST` | `None` | Frames a client may send at once above `MESSAGE_RATE`. `None`: one second's worth |
 | `INBOX_SIZE` | 32 | Frames received and not yet read by the view |
 | `BACKPRESSURE_TIMEOUT` | 10 s | How long the inbox may stay full, or a send may wait for a slow client, before closing with 1013 |
 | `HEARTBEAT_INTERVAL` | 20 s | Seconds between heartbeat ticks. `None` disables them |
@@ -524,10 +529,44 @@ REALTIME = {"THREAD_POOL_SIZE": 16, "MAX_MESSAGE_SIZE": 256 * 1024}
 | `DISCONNECT_GRACE` | 1 s | After a disconnect, how long a view that is not reading may keep running |
 | `MIDDLEWARE` | `None` | Middleware around WebSockets. `None`: `settings.MIDDLEWARE`. All of it must be async-capable |
 | `THREAD_POOL_SIZE` | 8 | Threads shared by all connections for their sync code (ORM, sync middleware). Also bounds the database connections they open |
+| `DATABASE_CHECK_INTERVAL` | 60 s | How often each of those threads checks its database connections, before running code, as an HTTP request does when it starts. Also after any database error. `None` disables it (see [Database connections](#database-connections)) |
 | `MAX_SUBSCRIPTIONS` | 100 | Topics one connection may subscribe to on the multiplexed endpoint |
 | `HISTORY_LIMIT` | 100 | Most messages replayed when a client recovers |
 | `PRESENCE_INTERVAL` | 5 s | Seconds between presence state broadcasts |
 | `SHUTDOWN_TIMEOUT` | 10 s | On ASGI lifespan shutdown, how long to wait for connections to close |
+
+A view can override the limits of its own connections, using the same names in lowercase: `MAX_MESSAGE_SIZE`, `MESSAGE_RATE`, `MESSAGE_BURST`, `INBOX_SIZE`, `BACKPRESSURE_TIMEOUT`, the three `HEARTBEAT_*` and `DISCONNECT_GRACE`. For example, to close silent clients only where they send an application-level ping:
+
+```python
+from django_asgi_realtime.consumers import WebSocketConsumer
+from django_asgi_realtime.decorators import websocket
+
+
+@websocket(heartbeat_timeout=60, message_rate=10, message_burst=20)
+async def game(request, websocket):
+	await websocket.accept()
+	async for message in websocket:  # the client sends "ping" every 25 s
+		await websocket.send_text(message)
+
+
+class Upload(WebSocketConsumer):
+	limits = {"max_message_size": 16 * 1024 * 1024}
+```
+
+The multiplexed endpoint comes from the package, so wrap its view to give it limits. `realtime.js` pings every 25 s, which makes it the natural place for a heartbeat timeout:
+
+```python
+from django.urls import path
+
+from django_asgi_realtime.decorators import websocket
+from django_asgi_realtime.multiplex import endpoint
+
+urlpatterns = [
+	path("realtime/", websocket(heartbeat_timeout=60)(endpoint.websocket_view)),
+]
+```
+
+Limits apply to each connection: every frame counts towards `MESSAGE_RATE`, including the endpoint's requests and pings, and a client that reconnects starts with a full burst. To limit connections per IP address, use the proxy (`limit_conn` and `limit_req` in nginx).
 
 ### Tests
 
@@ -575,6 +614,7 @@ What it takes to go from a few hundred to tens of thousands of connections in pr
 4. Raise the open file limits and nginx's connection limits.
 5. Keep handlers fast: slow work goes to a task queue.
 6. Roll out deployments gradually.
+7. Monitor every process: connections, messages and closes caused by limits.
 
 ### No compression
 
@@ -660,7 +700,35 @@ ulimits:
   nofile: { soft: 65535, hard: 65535 }
 ```
 
-Database connections are also bounded: each process opens at most `THREAD_POOL_SIZE` (8 by default) for the sync code of its WebSockets. With 16 processes, that is up to 128 PostgreSQL connections on top of the HTTP ones; adjust `max_connections` or use a pooler.
+### Database connections
+
+Each process opens at most `THREAD_POOL_SIZE` database connections (8 by default) for the sync code of its WebSockets, ORM included: with 16 processes, that is up to 128 PostgreSQL connections on top of the HTTP ones. Adjust `max_connections` or use a pooler.
+
+An HTTP request checks its database connections when it starts and closes them when it ends, according to `CONN_MAX_AGE` and `CONN_HEALTH_CHECKS`. A WebSocket can last for hours, and its threads are shared, so their connections outlive any single WebSocket. Without further checks, a connection closed by the database server (an idle timeout, a failover, a restart) would fail every query of the WebSockets using that thread until one of them ended.
+
+So before running sync code, each thread runs Django's own `close_old_connections()` if `DATABASE_CHECK_INTERVAL` seconds (60) have passed since its last check, and always after a database error. What that means for each configuration:
+
+| Database settings | Behaviour |
+|---|---|
+| `CONN_MAX_AGE = 0` (Django's default) | The thread opens a new connection at most once per interval. A connection that dies within the interval fails one query; the next one reconnects |
+| `CONN_MAX_AGE > 0` or `None`, with `CONN_HEALTH_CHECKS = True` | The connection is reused and checked with a ping at most once per interval. A dead connection is replaced without errors, unless it dies within the interval |
+| `CONN_MAX_AGE > 0` or `None`, without health checks | A dead connection fails one query; the next one reconnects. The same as in Django's HTTP requests |
+
+```python
+DATABASES = {
+	"default": {
+		# ...
+		"CONN_MAX_AGE": None,
+		"CONN_HEALTH_CHECKS": True,
+	},
+}
+REALTIME = {"DATABASE_CHECK_INTERVAL": 30}  # below any idle timeout on the way
+```
+
+- **Recommended:** persistent connections with health checks, and an interval below the idle timeouts between Django and the database (PgBouncer's `server_idle_timeout`, cloud NAT gateways, firewalls).
+- **No cursors across long waits.** Since threads are shared, a connection may be closed or replaced between two sync calls. Do not keep a server-side cursor open (`aiterator()`) while you await something slow, such as sending to the client: load the rows first. Session state (`SET`, temporary tables, advisory locks) does not survive between calls either, as it does not between HTTP requests.
+- **Tests.** Inside Django's `TestCase`, WebSocket code runs in the test's thread to see its transaction, and is not checked.
+- The checks need asgiref 3.13 or later. With an older version, each WebSocket gets its own thread instead of sharing `THREAD_POOL_SIZE`, and its connections are only checked when it opens and closes.
 
 ### Fast handlers
 
@@ -671,6 +739,46 @@ Each connection has its own reader, an async view never blocks another, and sync
 - **Shutdown.** No ASGI server notifies the application before closing WebSockets: Uvicorn closes them with 1012, Hypercorn waits for the client to leave, and Granian and Daphne cut them off without a close frame.
 - **Reconnection.** `realtime.js` reconnects with exponential backoff and full jitter, so thousands of browsers do not come back in the same second. On reconnect it sends `since` and recovers what it missed if the backend keeps history.
 - **Gradual rollout.** Restart processes one at a time: with `least_conn`, the reopened connections go to the processes that are still running.
+
+### Monitoring
+
+Each process counts its connections and messages. `get_stats()` returns a snapshot, cheap enough to call from a metrics endpoint or a periodic log line; add up the numbers of every process in your monitoring system:
+
+```python
+from django_asgi_realtime.stats import get_stats
+
+get_stats()
+# {"connections": 3, "connections_opened": 10, "connections_closed": 7,
+#  "messages_received": 120, "messages_sent": 450,
+#  "limits_exceeded": {"message_rate": 1}, "subscriptions_overflowed": 0}
+```
+
+For individual events there are Django signals in `django_asgi_realtime.signals`. None is sent per message:
+
+| Signal | Arguments | When |
+|---|---|---|
+| `websocket_connected` | `websocket`, `request` | After `accept()` |
+| `websocket_disconnected` | `websocket`, `request`, `code`, `duration` | An accepted connection ended. `code` is 1006 if the client vanished without a close frame; `duration` is in seconds |
+| `websocket_limit_exceeded` | `websocket`, `request`, `limit`, `code` | The server is closing the connection because of `limit`: `"message_size"`, `"message_rate"`, `"inbox"`, `"send"` or `"heartbeat"` |
+| `subscription_overflowed` | `backend`, `topic` | A pub/sub subscriber fell behind and lost messages. The sender is the backend class |
+
+```python
+import logging
+
+from django.dispatch import receiver
+
+from django_asgi_realtime.signals import websocket_limit_exceeded
+
+logger = logging.getLogger(__name__)
+
+
+@receiver(websocket_limit_exceeded)
+async def log_abuse(sender, websocket, request, limit, code, **kwargs):
+	user = await request.auser()
+	logger.warning("Closed %s for %s (%s)", request.path, user, limit)
+```
+
+Receivers are called with `asend_robust()`: an exception is logged and never breaks the connection. Prefer async receivers; sync ones take a thread from `THREAD_POOL_SIZE` for every connection that opens or closes.
 
 ### When to consider something else
 
@@ -744,6 +852,7 @@ The stack-level replacements are in [What it replaces](#what-it-replaces). In th
 | `channel_layer.group_send(group, {"type": ...})` | `await apublish(topic, data)` |
 | `async_to_sync(channel_layer.group_send)` from sync code | `publish(topic, data)` or `publish_on_commit(...)` |
 | `database_sync_to_async` | The ORM's async API, or `sync_to_async` |
+| `aclose_old_connections()` | Not needed: each thread checks its connections every `DATABASE_CHECK_INTERVAL` seconds and after errors |
 | Single-recipient channels (`channel_name`) | A dedicated topic per user, for example `f"user:{user.pk}"` |
 
 A typical Channels consumer:
@@ -793,7 +902,9 @@ becomes the `ChatConsumer` in [The same events in a class](#the-same-events-in-a
 - **Middleware.** The project's entire `MIDDLEWARE` runs during the handshake and on disconnect. A middleware that assumes HTTP may need to check `hasattr(request, "websocket")`.
 - **Synchronous middleware.** Every middleware around WebSockets must be async-capable (`MiddlewareMixin`, or `sync_and_async_middleware`). A sync-only one would hold a thread for the whole connection, so the handler refuses to start and names it. Convert it, or leave it out of WebSockets with `REALTIME["MIDDLEWARE"]`.
 - **Origin.** `AllowedHostsOriginValidator` only compares the Origin's host with `ALLOWED_HOSTS`; django-asgi-realtime also checks the scheme, like Django's CSRF (see [Origin behind proxies](#one-process-per-core-load-balanced-by-nginx)).
-- **Lost messages.** Channels silently drops whatever does not fit in the layer (`capacity`). Here a slow subscriber gets a 1013 close, and the client can recover what it missed with `since` if the backend keeps history.
+- **Database connections.** Channels runs `close_old_connections()` on every message from the client. Here each shared thread does it before running code, at most every `DATABASE_CHECK_INTERVAL` seconds (60) and after any database error. See [Database connections](#database-connections).
+- **Lost messages.** Channels silently drops whatever does not fit in the layer (`capacity`). Here a slow subscriber gets a 1013 close, and the client can recover what it missed with `since` if the backend keeps history. The `subscription_overflowed` signal tells you when it happens.
+- **Limits.** A frame larger than `MAX_MESSAGE_SIZE` (1 MiB) closes the connection with 1009, and a view that stops reading for `BACKPRESSURE_TIMEOUT` closes it with 1013. Raise them, globally or [per view](#settings), if a consumer receives bigger frames or takes long to process each one.
 
 ## Development
 

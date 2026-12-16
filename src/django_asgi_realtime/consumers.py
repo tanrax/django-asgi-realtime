@@ -30,9 +30,11 @@ class WebSocketConsumer:
 
 	With ``decode_json = True`` text frames are parsed before ``receive()``.
 	Invalid JSON closes the connection with 1007 and binary frames with 1003.
+	``limits`` takes the same overrides as ``@websocket(...)``.
 	"""
 
 	decode_json: ClassVar[bool] = False
+	limits: ClassVar[dict[str, Any]] = {}
 
 	def __init__(
 		self, request: HttpRequest, websocket: WebSocket, **kwargs: Any
@@ -51,7 +53,7 @@ class WebSocketConsumer:
 
 		view.__name__ = view.__qualname__ = cls.__name__
 		view.__module__ = cls.__module__
-		return websocket(view)
+		return websocket(**cls.limits)(view)
 
 	async def dispatch(self) -> None:
 		await self.connect()

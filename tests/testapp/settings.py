@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -35,6 +36,20 @@ DATABASES = {
 		"NAME": os.environ.get("SQLITE_PATH", BASE_DIR / "db.sqlite3"),
 	},
 }
+
+# A real PostgreSQL server for the tests about database connections that a
+# websocket keeps for a long time (the first of POSTGRES_URLS).
+if postgres_url := os.environ.get("POSTGRES_URLS", "").split(",")[0]:
+	parts = urlsplit(postgres_url)
+	DATABASES["postgres"] = {
+		"ENGINE": "django.db.backends.postgresql",
+		"NAME": parts.path.lstrip("/"),
+		"USER": parts.username,
+		"PASSWORD": parts.password,
+		"HOST": parts.hostname,
+		"PORT": parts.port,
+		"TEST": {"DEPENDENCIES": []},
+	}
 
 USE_TZ = True
 

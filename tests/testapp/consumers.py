@@ -29,6 +29,7 @@ class EchoConsumer(WebSocketConsumer):
 
 class JsonConsumer(WebSocketConsumer):
 	decode_json = True
+	limits = {"max_message_size": 64}
 
 	async def receive(self, message: Any) -> None:
 		await self.websocket.send_json({"received": message})

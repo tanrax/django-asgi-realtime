@@ -93,6 +93,13 @@ class PresenceTracker:
 			members.update(remote.members)
 		return group(members)
 
+	def count(self, topic: str) -> int:
+		"""How many keys (users) are present, however many connections each has."""
+		keys = {key for key, _ in self._local.get(topic, {}).values()}
+		for remote in self._remote.get(topic, {}).values():
+			keys.update(key for key, _ in remote.members.values())
+		return len(keys)
+
 	async def watch(self, topic: str) -> asyncio.Queue[dict[str, Any]]:
 		"""A queue of ``{"joins": ..., "leaves": ...}`` diffs for ``topic``."""
 		await self._follow(topic)

@@ -1,5 +1,7 @@
 """Event-style consumers: connect, receive, disconnect and JSON decoding."""
 
+import json
+
 import pytest
 from django.test import AsyncClient
 
@@ -78,6 +80,18 @@ async def test_decode_json_closes_on_bad_input(app, send, code):
 	# Then
 	assert closed.value.code == code
 	assert views.events == [f"json-disconnect:{code}"]
+
+
+async def test_consumer_limits_apply_to_its_connections(app):
+	# Given: JsonConsumer.limits sets max_message_size to 64 bytes.
+	async with WebSocketSession(app, "/ws/json/") as ws:
+		# When
+		await ws.send_text(json.dumps("a" * 64))
+		with pytest.raises(Closed) as closed:
+			await ws.receive()
+
+	# Then
+	assert closed.value.code == 1009
 
 
 async def test_plain_get_to_a_consumer_answers_426():

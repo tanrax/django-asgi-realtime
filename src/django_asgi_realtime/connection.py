@@ -21,6 +21,7 @@ the view runs in the connection's own task inside a cancel scope.
 import asyncio
 import collections
 import contextlib
+import dataclasses
 import logging
 import time
 import weakref
@@ -29,6 +30,12 @@ from dataclasses import dataclass
 from typing import Any, ClassVar, Self
 
 from .conf import realtime_setting
+from .signals import (
+	websocket_connected,
+	websocket_disconnected,
+	websocket_limit_exceeded,
+)
+from .stats import counters
 from .websocket import (
 	CloseCode,
 	Message,
@@ -51,6 +58,8 @@ class Limits:
 	heartbeat_timeout: float | None
 	heartbeat_payload: str | None
 	disconnect_grace: float
+	message_rate: float | None = None
+	message_burst: float | None = None
 
 	@classmethod
 	def from_settings(cls) -> Self:
@@ -62,6 +71,8 @@ class Limits:
 			heartbeat_timeout=realtime_setting("HEARTBEAT_TIMEOUT"),
 			heartbeat_payload=realtime_setting("HEARTBEAT_PAYLOAD"),
 			disconnect_grace=realtime_setting("DISCONNECT_GRACE"),
+			message_rate=realtime_setting("MESSAGE_RATE"),
+			message_burst=realtime_setting("MESSAGE_BURST"),
 		)
 
 
@@ -91,6 +102,10 @@ class Mailbox:
 
 	def __len__(self) -> int:
 		return len(self._items) if self._items else 0
+
+	def resize(self, maxsize: int) -> None:
+		self._maxsize = maxsize
+		self._wake(self._putter)
 
 	@staticmethod
 	def _wake(waiter: asyncio.Future[None] | None) -> None:
@@ -144,14 +159,23 @@ class Connection:
 		self._send_lock = asyncio.Lock()
 		self.websocket = WebSocket(scope, self.inbox.get, self._send)
 		self.websocket.spawner = self.spawn
+		self.websocket.on_accept = self._accepted
+		# The handshake's HttpRequest, for signal receivers. Set by the handler.
+		self.request: Any = None
 		self.last_seen = time.monotonic()
+		self.accepted_at: float | None = None
 		self.done = False
 		self._finished: asyncio.Future[None] | None = None
 		self._task_group: asyncio.TaskGroup | None = None
 		self._view_scope: asyncio.Timeout | None = None
 		self._grace: asyncio.TimerHandle | None = None
 		self._client_gone = False
+		self._disconnect_code: int | None = None
+		self._heartbeat: asyncio.Task[None] | None = None
 		self._spawned: set[asyncio.Task[Any]] = set()
+		# Token bucket for MESSAGE_RATE, filled on the first frame.
+		self._tokens = 0.0
+		self._refilled: float | None = None
 
 	# Public API.
 
@@ -161,15 +185,15 @@ class Connection:
 		try:
 			async with asyncio.TaskGroup() as task_group:
 				self._task_group = task_group
-				helpers = [task_group.create_task(self._read_loop())]
-				if self._needs_heartbeat():
-					helpers.append(task_group.create_task(self._heartbeat_loop()))
+				reader = task_group.create_task(self._read_loop())
+				self._start_heartbeat()
 				try:
 					result = await main
 				finally:
 					# Spawned tasks live as long as the connection, not longer.
-					for task in (*helpers, *self._spawned):
-						task.cancel()
+					for task in (reader, self._heartbeat, *self._spawned):
+						if task is not None:
+							task.cancel()
 			return result
 		finally:
 			self.done = True
@@ -178,6 +202,26 @@ class Connection:
 			if self._finished is not None and not self._finished.done():
 				self._finished.set_result(None)
 			Connection.active.discard(self)
+			if self.accepted_at is not None:
+				counters.connections_closed += 1
+				await websocket_disconnected.asend_robust(
+					sender=Connection,
+					websocket=self.websocket,
+					request=self.request,
+					code=self._close_code(),
+					duration=time.monotonic() - self.accepted_at,
+				)
+
+	def configure(self, **limits: Any) -> None:
+		"""
+		Override some limits for this connection, by ``Limits`` field name.
+
+		The handler applies the ones given to ``@websocket(...)`` before the
+		view runs.
+		"""
+		self.limits = dataclasses.replace(self.limits, **limits)
+		self.inbox.resize(self.limits.inbox_size)
+		self._start_heartbeat()
 
 	async def wait_finished(self) -> None:
 		if self.done:
@@ -231,20 +275,33 @@ class Connection:
 		while True:
 			message = await self._asgi_receive()
 			self.last_seen = time.monotonic()
-			is_data = message["type"] == "websocket.receive"
-			if is_data and frame_size(message) > self.limits.max_message_size:
-				await self.abort(CloseCode.MESSAGE_TOO_BIG, "Message too big")
-				return
+			if message["type"] == "websocket.receive":
+				counters.messages_received += 1
+				if frame_size(message) > self.limits.max_message_size:
+					await self._exceed(
+						"message_size", CloseCode.MESSAGE_TOO_BIG, "Message too big"
+					)
+					return
+				if not self._take_token():
+					await self._exceed(
+						"message_rate",
+						CloseCode.POLICY_VIOLATION,
+						"Rate limit exceeded",
+					)
+					return
 			try:
 				async with asyncio.timeout(self.limits.backpressure_timeout):
 					await self.inbox.put(message)
 			except TimeoutError:
-				await self.abort(CloseCode.TRY_AGAIN_LATER, "Server too busy")
+				await self._exceed(
+					"inbox", CloseCode.TRY_AGAIN_LATER, "Server too busy"
+				)
 				return
 			if message["type"] == "websocket.disconnect":
 				# A view blocked in receive() sees the disconnect right away;
 				# one busy with something else is stopped after a grace period.
 				self._client_gone = True
+				self._disconnect_code = message.get("code")
 				self._grace = asyncio.get_running_loop().call_later(
 					self.limits.disconnect_grace, self._stop_view
 				)
@@ -258,17 +315,25 @@ class Connection:
 			limits.heartbeat_payload is not None or limits.heartbeat_timeout is not None
 		)
 
+	def _start_heartbeat(self) -> None:
+		if (
+			self._heartbeat is None
+			and self._task_group is not None
+			and self._needs_heartbeat()
+		):
+			self._heartbeat = self._task_group.create_task(self._heartbeat_loop())
+
 	async def _heartbeat_loop(self) -> None:
-		interval = self.limits.heartbeat_interval
-		if not interval:
-			return
-		while True:
-			await asyncio.sleep(interval)
+		# Limits are read on every tick: the view may override them.
+		while self._needs_heartbeat():
+			await asyncio.sleep(self.limits.heartbeat_interval or 0)
 			if self.websocket.state is not WebSocketState.CONNECTED:
 				continue
 			timeout = self.limits.heartbeat_timeout
 			if timeout and time.monotonic() - self.last_seen > timeout:
-				await self.abort(CloseCode.GOING_AWAY, "Heartbeat timeout")
+				await self._exceed(
+					"heartbeat", CloseCode.GOING_AWAY, "Heartbeat timeout"
+				)
 				return
 			# Never wait behind a send in progress: the client is busy receiving
 			# data anyway, which proves the path is alive.
@@ -279,8 +344,52 @@ class Connection:
 				await self._send_control(
 					{"type": "websocket.send", "text": self.limits.heartbeat_payload}
 				)
+		self._heartbeat = None
 
 	# Helpers.
+
+	def _take_token(self) -> bool:
+		"""Token bucket: ``message_rate`` per second, ``message_burst`` at most."""
+		rate = self.limits.message_rate
+		if rate is None:
+			return True
+		burst = self.limits.message_burst or max(rate, 1.0)
+		now = self.last_seen
+		if self._refilled is None:
+			self._tokens = burst
+		else:
+			self._tokens = min(burst, self._tokens + (now - self._refilled) * rate)
+		self._refilled = now
+		if self._tokens < 1:
+			return False
+		self._tokens -= 1
+		return True
+
+	async def _exceed(self, limit: str, code: int, reason: str) -> None:
+		"""Close because of a limit, telling the monitoring first."""
+		counters.limits_exceeded[limit] += 1
+		await websocket_limit_exceeded.asend_robust(
+			sender=Connection,
+			websocket=self.websocket,
+			request=self.request,
+			limit=limit,
+			code=code,
+		)
+		await self.abort(code, reason)
+
+	async def _accepted(self) -> None:
+		self.accepted_at = time.monotonic()
+		counters.connections_opened += 1
+		await websocket_connected.asend_robust(
+			sender=Connection, websocket=self.websocket, request=self.request
+		)
+
+	def _close_code(self) -> int:
+		if self.websocket.close_code is not None:
+			return self.websocket.close_code
+		if self._disconnect_code is not None:
+			return self._disconnect_code
+		return CloseCode.ABNORMAL_CLOSURE
 
 	def _stop_view(self) -> None:
 		scope = self._view_scope
@@ -298,11 +407,13 @@ class Connection:
 				async with self._send_lock:
 					await self._asgi_send(message)
 		except TimeoutError:
-			await self.abort(CloseCode.TRY_AGAIN_LATER, "Client too slow")
+			await self._exceed("send", CloseCode.TRY_AGAIN_LATER, "Client too slow")
 			raise WebSocketDisconnect(CloseCode.TRY_AGAIN_LATER) from None
 		except OSError:
 			self._client_gone = True
 			raise
+		if message["type"] == "websocket.send":
+			counters.messages_sent += 1
 
 	async def _send_control(self, message: Message) -> None:
 		"""Best effort: a close or ping must not hang a dying connection."""

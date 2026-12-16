@@ -10,6 +10,7 @@ import pytest
 from django.test import override_settings
 
 from django_asgi_realtime.connection import Connection, Limits
+from django_asgi_realtime.decorators import websocket
 from django_asgi_realtime.handler import RealtimeASGIHandler
 from django_asgi_realtime.websocket import WebSocketDisconnect
 from testapp import views
@@ -143,6 +144,91 @@ async def test_heartbeat_timeout_spares_active_clients(app):
 
 			# Then
 			assert not ws.task.done()
+
+
+async def echo_each(ws: WebSocketSession, frames: int) -> list[str | int]:
+	"""Send frames one by one; collect the echoes, or the close code."""
+	received: list[str | int] = []
+	try:
+		for n in range(frames):
+			await ws.send_text(str(n))
+			received.append(await ws.receive())
+	except Closed as closed:
+		received.append(closed.code)
+	return received
+
+
+@pytest.mark.parametrize(
+	"frames, outcome",
+	[
+		pytest.param(3, ["0", "1", "2"], id="within-the-burst"),
+		pytest.param(4, ["0", "1", "2", 1008], id="over-the-burst"),
+	],
+)
+async def test_message_rate_allows_a_burst_then_closes(app, frames, outcome):
+	# Given
+	settings = {"MESSAGE_RATE": 0.1, "MESSAGE_BURST": 3}
+	with override_settings(REALTIME=settings):
+		async with WebSocketSession(app, "/ws/echo/") as ws:
+			# When
+			received = await echo_each(ws, frames)
+
+	# Then
+	assert received == outcome
+
+
+async def test_message_rate_refills_over_time(app):
+	# Given: one frame at a time, twenty per second.
+	settings = {"MESSAGE_RATE": 20, "MESSAGE_BURST": 1}
+	with override_settings(REALTIME=settings):
+		async with WebSocketSession(app, "/ws/echo/") as ws:
+			# When
+			replies = []
+			for n in range(3):
+				await ws.send_text(str(n))
+				replies.append(await ws.receive())
+				await asyncio.sleep(0.06)
+
+	# Then
+	assert replies == ["0", "1", "2"]
+
+
+@pytest.mark.parametrize(
+	"path, outcome",
+	[
+		pytest.param("/ws/echo/", ["0", "1", "2"], id="project-limits"),
+		pytest.param("/ws/limited/", ["0", "1", 1008], id="view-limits"),
+	],
+)
+async def test_a_view_can_override_the_limits(app, path, outcome):
+	# Given
+	async with WebSocketSession(app, path) as ws:
+		# When
+		received = await echo_each(ws, 3)
+
+	# Then
+	assert received == outcome
+
+
+async def test_a_view_can_enable_its_own_heartbeat_timeout(app):
+	# Given: the project has no heartbeat timeout; /ws/watched/ sets one.
+	with override_settings(REALTIME=FAST):
+		async with WebSocketSession(app, "/ws/watched/") as ws:
+			# When
+			code = await ws.wait_closed()
+
+	# Then
+	assert code == 1001
+
+
+def test_unknown_view_limits_are_refused():
+	# Given
+	async def view(request, websocket):
+		pass
+
+	# When / Then
+	with pytest.raises(TypeError, match="message_rat"):
+		websocket(message_rat=1)(view)
 
 
 async def test_spawned_task_runs_next_to_the_view(app):

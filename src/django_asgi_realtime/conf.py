@@ -11,6 +11,12 @@ DEFAULTS: dict[str, Any] = {
 	"ALLOW_MISSING_ORIGIN": True,
 	# Largest text (UTF-8) or binary frame accepted, in bytes. Larger: 1009.
 	"MAX_MESSAGE_SIZE": 1024 * 1024,
+	# Data frames per second a client may send on average. Faster: 1008. None
+	# disables the limit.
+	"MESSAGE_RATE": None,
+	# Frames a client may send in a burst above MESSAGE_RATE. None: one
+	# second's worth (MESSAGE_RATE, at least 1).
+	"MESSAGE_BURST": None,
 	# Frames read from the client but not yet consumed by the view.
 	"INBOX_SIZE": 32,
 	# How long the inbox may stay full, or a send may wait for a slow client,
@@ -32,6 +38,11 @@ DEFAULTS: dict[str, Any] = {
 	# Threads shared by all websocket connections for their sync code (ORM,
 	# sync middleware). Also bounds the database connections they open.
 	"THREAD_POOL_SIZE": 8,
+	# Before running sync code, each of those threads runs Django's
+	# close_old_connections() if this many seconds passed since its last check
+	# (and always after a database error): CONN_MAX_AGE and CONN_HEALTH_CHECKS
+	# then work as in HTTP requests. None disables it.
+	"DATABASE_CHECK_INTERVAL": 60.0,
 	# Multiplexed endpoint: topics one connection may subscribe to at once.
 	"MAX_SUBSCRIPTIONS": 100,
 	# Multiplexed endpoint: most messages replayed when a client recovers.

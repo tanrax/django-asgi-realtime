@@ -13,6 +13,7 @@ type Message = dict[str, Any]
 type Receive = Callable[[], Awaitable[Message]]
 type Send = Callable[[Message], Awaitable[None]]
 type Spawner = Callable[[Coroutine[Any, Any, Any]], asyncio.Task[Any]]
+type AcceptHook = Callable[[], Awaitable[None]]
 
 
 class WebSocketState(enum.Enum):
@@ -28,6 +29,8 @@ class CloseCode(enum.IntEnum):
 	GOING_AWAY = 1001
 	PROTOCOL_ERROR = 1002
 	UNSUPPORTED_DATA = 1003
+	# Never sent: it reports a connection lost without a close frame.
+	ABNORMAL_CLOSURE = 1006
 	INVALID_PAYLOAD = 1007
 	POLICY_VIOLATION = 1008
 	MESSAGE_TOO_BIG = 1009
@@ -66,6 +69,8 @@ class WebSocket:
 		self._connect_received = False
 		# Set by the connection supervisor (phase 3) to run sibling tasks.
 		self.spawner: Spawner | None = None
+		# Set by the connection supervisor, awaited once accept() succeeds.
+		self.on_accept: AcceptHook | None = None
 
 	@property
 	def subprotocols(self) -> list[str]:
@@ -117,6 +122,8 @@ class WebSocket:
 		await self._send(message)
 		self.subprotocol = subprotocol
 		self.state = WebSocketState.CONNECTED
+		if self.on_accept is not None:
+			await self.on_accept()
 
 	async def close(self, code: int = CloseCode.NORMAL, reason: str = "") -> None:
 		"""
