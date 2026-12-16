@@ -920,6 +920,10 @@ uv run pytest                           # everything: backends and real servers
 
 The JavaScript client test needs Node.js 22 or later.
 
+## Contributing
+
+Contributions are welcome! Please see the [contribution guidelines](https://git.andros.dev/andros/contribute) for instructions on how to submit issues or pull requests.
+
 ## License
 
 BSD-3-Clause. See [LICENSE](https://github.com/tanrax/django-asgi-realtime/blob/main/LICENSE).
