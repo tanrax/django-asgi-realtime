@@ -44,7 +44,7 @@ Measured with Docker, with the server limited to 1 CPU and without WebSocket com
 
 ## Projects using it
 
-- [Django LiveView](https://django-liveview.andros.dev): real-time, reactive interfaces written in Python, inspired by Phoenix LiveView. It runs on django-asgi-realtime or on Channels.
+- [Django LiveView](https://django-liveview.andros.dev): real-time, reactive interfaces written in Python, inspired by Phoenix LiveView.
 - [andross-to-do](https://git.andros.dev/andros/andross-to-do): a single-user to-do app with real-time interactions, influenced by Microsoft To Do.
 - [django-asgi-realtime-demo-chat](https://github.com/tanrax/django-asgi-realtime-demo-chat): the chat from the [quick start tutorial](#quick-start-tutorial), with rooms, private rooms and presence.
 
