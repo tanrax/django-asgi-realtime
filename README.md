@@ -42,6 +42,14 @@ Measured with Docker, with the server limited to 1 CPU and without WebSocket com
 | 2 KB of HTML to 2,000 subscribers, 5 per second | 39% delivered within the window, p50 4.3 s, CPU at 99% | **100% delivered, p50 28 ms, CPU at 24%** | |
 | Memory with 2,000 open connections | 134 MiB | **118 MiB** | Tie per connection (~34 KiB) |
 
+## Projects using it
+
+- [Django LiveView](https://django-liveview.andros.dev): real-time, reactive interfaces written in Python, inspired by Phoenix LiveView. It runs on django-asgi-realtime or on Channels.
+- [andross-to-do](https://git.andros.dev/andros/andross-to-do): a single-user to-do app with real-time interactions, influenced by Microsoft To Do.
+- [django-asgi-realtime-demo-chat](https://github.com/tanrax/django-asgi-realtime-demo-chat): the chat from the [quick start tutorial](#quick-start-tutorial), with rooms, private rooms and presence.
+
+Using it in your project? Open a pull request to add it to the list.
+
 ## Getting started
 
 Requires Python 3.12 or later and Django 6.1 or later.
